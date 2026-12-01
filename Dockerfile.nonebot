@@ -1,0 +1,93 @@
+# ============================================================
+#  NoneBot2 业务层镜像
+#
+#  说明：
+#   - 两个插件（maimaidx / bilibili）都依赖 playwright 渲染图片，
+#     故安装 Chromium 及所需系统库。
+#   - 代码与配置通过 docker-compose 的 volume 挂载覆盖，
+#     改插件/配置只需 docker compose restart nonebot，无需重建镜像；
+#     新增/升级 Python 依赖才需要 rebuild。
+# ============================================================
+FROM python:3.10-slim
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    PIP_DISABLE_PIP_VERSION_CHECK=1 \
+    TZ=Asia/Shanghai
+
+# 系统依赖：playwright/chromium 运行库 + pillow + 编译兜底
+RUN set -eux; \
+    apt-get update; \
+    apt-get install -y --no-install-recommends \
+        tzdata \
+        curl \
+        wget \
+        ffmpeg \
+        fonts-noto-cjk \
+        fonts-noto-color-emoji \
+        libnss3 libnspr4 libatk1.0-0 libatk-bridge2.0-0 libcups2 \
+        libdrm2 libxkbcommon0 libxcomposite1 libxdamage1 libxfixes3 \
+        libxrandr2 libgbm1 libpango-1.0-0 libcairo2 libasound2 \
+        libatspi2.0-0 libx11-6 libxcb1 libxext6 libxrender1 \
+        libjpeg62-turbo libpng16-16 libwebp7 libtiff6 libfreetype6 \
+        libglib2.0-0 libdbus-1-3 libexpat1 libffi8; \
+    rm -rf /var/lib/apt/lists/*
+
+WORKDIR /app
+
+# 先装依赖（利用层缓存：依赖不变则不重装）
+COPY pyproject.toml ./
+# 注意：maimaidx 与 rollpig-plus 必须分两步安装。
+# 合并成一条 pip install 会让解析器同时求解两者的 Pillow 约束
+# （maimaidx 3.1.3 要求 pillow<12，rollpig 要求 >=12.2）而回溯到
+# maimaidx 的远古版本，最终 ResolutionImpossible。
+# 分步安装时第二步只解析 rollpig 的依赖，pillow 升级对已装的
+# maimaid 仅为警告（实测其代码用的都是 Image.Resampling.* 新 API，兼容）。
+RUN set -eux; \
+    pip install --upgrade pip; \
+    pip install . ; \
+    pip install nonebot-plugin-maimaidx nonebot-plugin-localstore ; \
+    pip install nonebot-plugin-rollpig-plus ; \
+    playwright install --with-deps chromium; \
+    playwright install-deps chromium || true
+
+# 图片帮助插件（picmenu-next）：依赖 htmlrender/playwright，镜像已装 chromium
+RUN pip install nonebot-plugin-picmenu-next
+# 拼音缩写翻译「能不能好好说话」（/nbnhhsh、/好好说话）；依赖 httpx + pillow + platformdirs
+# ddgs：qqbot_ai 的联网搜索工具（同步库，跑在线程里）
+RUN pip install "pillow<13" nonebot-plugin-nbnhhsh ddgs
+# 舞萌直连（plugins/qqbot_maimai_dx + vendor/MaimaiDXCHN）：机台协议加解密需要
+# pycryptodome。源码不进镜像（私有仓库 + 只读挂载），这里只装运行时依赖。
+RUN pip install "pycryptodome>=3.20,<4"
+# 歌词接龙（plugins/qqbot_lyric）：
+#   pypinyin   押韵判断（没装时退回内置常用字韵母表，仍能工作）
+#   opencc     lrclib 上大量中文歌词是繁体，繁转简后两岸歌词才能匹配
+RUN pip install pypinyin opencc-python-reimplemented
+# 舞萌绑定要解二维码图片：zxing-cpp 有 manylinux wheel，不需要 libzbar 之类的系统包
+RUN pip install zxing-cpp
+# 舞萌「识图」：成绩结算图 OCR。rapidocr 带 onnxruntime 和内置模型，
+# 本地 CPU 约 3~5 秒/张，不依赖 tesseract/libzbar 等系统包
+RUN pip install rapidocr-onnxruntime
+
+# 本地插件（vendored，随镜像一起构建，改代码后需 rebuild）
+#   plugins/nonebot_plugin_bilibili  B站视频解析（来自 GreaterLG70/nonebot-plugin-bilibili）
+#   plugins/qqbot_toolbox           基础命令工具箱
+#   plugins/qqbot_economy           签到金币 + 捕鱼
+# 说明：B站插件之所以 vendoring 而非 pip install，是因为 PyPI 上的
+# nonebot-plugin-bilibili 是 mengbingnaixi 的「动态订阅」插件，与我们要的
+# 「视频解析」插件同名不同物，直接 pip 会装错。源码放在 plugins/ 下由
+# bot.py 用 Path 加载，同时避开包名冲突。
+COPY plugins/ ./plugins/
+
+# 入口
+COPY bot.py ./
+COPY .env.prod ./
+# 启动前依赖自检：补装镜像外依赖（nbnhhsh / platformdirs），幂等
+COPY docker-entrypoint.sh ./
+RUN chmod +x /app/docker-entrypoint.sh
+
+EXPOSE 8080
+
+ENTRYPOINT ["/app/docker-entrypoint.sh"]
+CMD ["python", "bot.py"]
